@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+增强版生物AI神经元模拟
+Author: Dragonfly-AI-maker
+License: MIT
+Enhancements:
+1. 模拟钠/钾离子通道动力学（Hodgkin-Huxley简化模型）
+2. 绝对/相对不应期机制
+3. 突触延迟和神经递质释放
+4. 多神经元连接形成简易神经网络
+5. 批量输入处理和活动统计
+6. 单元测试和性能监控
+"""
+import numpy as np
+import matplotlib.pyplot as plt
+import time
+import unittest
+from typing import List, Optional, Tuple, Dict, Callable
+from dataclasses import dataclass
+
+
+# 数据类：存储神经元参数（更清晰的参数管理）
+@dataclass
+class NeuronParameters:
+    """神经元生物物理参数"""
+    # 电位参数 (mV)
+    resting_potential: float = -70.0
+    threshold_potential: float = -55.0
+    peak_potential: float = 40.0
+    reset_potential: float = -80.0
+    
+    # 离子通道参数
+    g_Na: float = 120.0  # 钠电导 (mS/cm²)
+    g_K: float = 36.0    # 钾电导 (mS/cm²)
+    g_L: float = 0.3     # 漏电导 (mS/cm²)
+    E_Na: float = 50.0   # 钠平衡电位 (mV)
+    E_K: float = -77.0   # 钾平衡电位 (mV)
+    E_L: float = -54.4   # 漏电流平衡电位 (mV)
+    
+    # 不应期参数 (ms)
+    absolute_refractory_period: float = 2.0  # 绝对不应期
+    relative_refractory_period: float = 5.0  # 相对不应期
+    
+    # 突触参数
+    synaptic_delay: float = 0.5  # 突触传递延迟 (ms)
+    neurotransmitter_decay: float = 0.1  # 神经递质衰减率
+    learning_rate: float = 0.01  # 赫布学习率
+    
+    # 动力学参数
+    decay_rate: float = 0.05  # 电位自然衰减率
+    time_step: float = 0.1    # 模拟时间步长 (ms)
+
+
+class EnhancedBiologicalNeuron:
+    """增强版生物神经元模型"""
+    def __init__(self, neuron_id: int, params: NeuronParameters = None):
+        # 基础配置
+        self.neuron_id = neuron_id
+        self.params = params or NeuronParameters()
+        
+        # 状态变量
+        self.current_potential = self.params.resting_potential
+        self.last_spike_time = -np.inf  # 上一次发放动作电位的时间
+        self.synaptic_weights = np.array([])  # 突触权重
+        self.pending_synaptic_inputs = []     # 延迟的突触输入
+        
+        # 历史记录
+        self.potential_history: List[Tuple[float, float]] = []  # (时间, 电位)
+        self.spike_times: List[float] = []                      # 动作电位发放时间
+        self.synaptic_input_history: List[float] = []           # 突触输入记录
+        
+        # 统计信息
+        self.spike_count = 0
+        self.firing_rate = 0.0  # 发放频率 (Hz)
+
+    def calculate_ion_currents(self) -> Dict[str, float]:
+        """
+        简化版Hodgkin-Huxley模型：计算钠、钾、漏电流
+        模拟真实神经元的离子通道动力学
+        """
+        V = self.current_potential
+        
+        # 简化的门控变量（避免复杂的微分方程，保持易用性）
+        m = 1.0 / (1.0 + np.exp(-(V + 40.0) / 10.0))  # 钠激活门控
+        h = 1.0 / (1.0 + np.exp((V + 65.0) / 10.0))    # 钠失活门控
+        n = 1.0 / (1.0 + np.exp(-(V + 55.0) / 10.0))   # 钾激活门控
+        
+        # 各离子电流计算 (mA/cm²)
+        I_Na = self.params.g_Na * (m**3) * h * (V - self.params.E_Na)
+        I_K = self.params.g_K * (n**4) * (V - self.params.E_K)
+        I_L = self.params.g_L * (V - self.params.E_L)
+        
+        return {"Na": I_Na, "K": I_K, "L": I_L}
+
+    def check_refractory_period(self, current_time: float) -> bool:
+        """
+        检查不应期：
+        - 绝对不应期：无法发放任何动作电位
+        - 相对不应期：需要更高的输入才能发放动作电位
+        """
+        time_since_last_spike = current_time - self.last_spike_time
+        
+        # 绝对不应期
+        if time_since_last_spike < self.params.absolute_refractory_period:
+            return True
+        
+        # 相对不应期：调整阈值
+        if time_since_last_spike < self.params.relative_refractory_period:
+            self.params.threshold_potential = -45.0  # 提高阈值
+        else:
+            self.params.threshold_potential = -55.0  # 恢复正常阈值
+        
+        return False
+
+    def add_synaptic_input(self, input_signal: np.ndarray, current_time: float):
+        """
+        添加突触输入（支持延迟传递，模拟神经递质扩散延迟）
+        """
+        # 初始化突触权重（首次输入时）
+        if len(self.synaptic_weights) == 0:
+            self.synaptic_weights = np.random.uniform(-0.5, 0.5, len(input_signal))
+        
+        # 计算加权输入
+        weighted_input = np.dot(input_signal, self.synaptic_weights)
+        
+        # 应用突触延迟
+        delay_time = current_time + self.params.synaptic_delay
+        self.pending_synaptic_inputs.append((delay_time, weighted_input))
+
+    def update(self, current_time: float, external_stimulus: float = 0.0) -> bool:
+        """
+        完整的神经元状态更新（核心方法）
+        :param current_time: 当前模拟时间 (ms)
+        :param external_stimulus: 外部刺激电流 (可选)
+        :return: 是否发放动作电位
+        """
+        # 1. 检查不应期
+        if self.check_refractory_period(current_time):
+            self.potential_history.append((current_time, self.current_potential))
+            return False
+        
+        # 2. 处理延迟的突触输入
+        total_synaptic_input = 0.0
+        new_pending_inputs = []
+        for delay_time, input_val in self.pending_synaptic_inputs:
+            if delay_time <= current_time:
+                total_synaptic_input += input_val * (1 - self.params.neurotransmitter_decay)
+            else:
+                new_pending_inputs.append((delay_time, input_val))
+        self.pending_synaptic_inputs = new_pending_inputs
+        self.synaptic_input_history.append(total_synaptic_input)
+        
+        # 3. 计算离子电流
+        ion_currents = self.calculate_ion_currents()
+        total_ion_current = sum(ion_currents.values())
+        
+        # 4. 更新膜电位
+        potential_change = (
+            -total_ion_current * self.params.time_step +  # 离子电流影响
+            total_synaptic_input +                        # 突触输入影响
+            external_stimulus                             # 外部刺激
+        )
+        
+        self.current_potential += potential_change
+        # 电位自然衰减
+        self.current_potential = (self.current_potential - self.params.resting_potential) * \
+                                 (1 - self.params.decay_rate) + self.params.resting_potential
+        
+        # 5. 检查动作电位发放
+        spike_fired = False
+        if self.current_potential >= self.params.threshold_potential:
+            # 发放动作电位（全或无）
+            self.current_potential = self.params.peak_potential
+            self.spike_times.append(current_time)
+            self.last_spike_time = current_time
+            self.spike_count += 1
+            spike_fired = True
+            
+            # 动作电位后重置（模拟复极化）
+            self.current_potential = self.params.reset_potential
+        
+        # 6. 记录状态
+        self.potential_history.append((current_time, self.current_potential))
+        
+        # 7. 更新发放频率
+        if current_time > 0:
+            self.firing_rate = self.spike_count / (current_time / 1000.0)  # 转换为Hz
+        
+        return spike_fired
+
+    def hebbian_learning(self, input_signal: np.ndarray):
+        """
+        改进版赫布学习：考虑发放频率和突触输入相关性
+        """
+        if self.spike_count > 0 and len(input_signal) == len(self.synaptic_weights):
+            # 学习率随发放频率自适应调整
+            adaptive_lr = self.params.learning_rate * (1 / (1 + self.firing_rate / 10))
+            # 更新权重并限制范围
+            self.synaptic_weights += adaptive_lr * input_signal * (self.current_potential / 100)
+            self.synaptic_weights = np.clip(self.synaptic_weights, -1.0, 1.0)
+
+    def reset(self):
+        """重置神经元所有状态"""
+        self.current_potential = self.params.resting_potential
+        self.last_spike_time = -np.inf
+        self.pending_synaptic_inputs = []
+        self.potential_history = []
+        self.spike_times = []
+        self.synaptic_input_history = []
+        self.spike_count = 0
+        self.firing_rate = 0.0
+
+    def plot_activity(self, show_ion_currents: bool = False):
+        """
+        增强版可视化：支持显示离子电流、发放频率等
+        """
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
+        
+        # 子图1：膜电位和动作电位
+        times = [t for t, v in self.potential_history]
+        potentials = [v for t, v in self.potential_history]
+        
+        ax1.plot(times, potentials, label="膜电位 (mV)", color="navy", linewidth=1.5)
+        ax1.scatter(self.spike_times, [self.params.peak_potential]*len(self.spike_times), 
+                   color="red", s=50, label="动作电位", zorder=5)
+        ax1.axhline(y=self.params.threshold_potential, color="orange", 
+                   linestyle="--", label="阈值电位")
+        ax1.axhline(y=self.params.resting_potential, color="green", 
+                   linestyle="--", label="静息电位")
+        ax1.set_ylabel("膜电位 (mV)")
+        ax1.set_title(f"神经元 {self.neuron_id} 活动记录")
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
+        
+        # 子图2：发放频率或离子电流
+        if show_ion_currents and len(self.potential_history) > 0:
+            # 计算离子电流历史
+            ion_times = []
+            na_currents = []
+            k_currents = []
+            for t, v in self.potential_history[::10]:  # 降采样提高绘图速度
+                self.current_potential = v
+                currents = self.calculate_ion_currents()
+                ion_times.append(t)
+                na_currents.append(currents["Na"])
+                k_currents.append(currents["K"])
+            
+            ax2.plot(ion_times, na_currents, color="red", label="钠电流")
+            ax2.plot(ion_times, k_currents, color="blue", label="钾电流")
+            ax2.set_ylabel("离子电流 (mA/cm²)")
+        else:
+            # 发放频率
+            firing_rates = [self.spike_count / (t/1000) if t > 0 else 0 for t, _ in self.potential_history]
+            ax2.plot(times, firing_rates, color="purple", label="发放频率 (Hz)")
+            ax2.plot(times, self.synaptic_input_history, color="orange", alpha=0.5, label="突触输入")
+            ax2.set_ylabel("频率/输入强度")
+        
+        ax2.set_xlabel("时间 (ms)")
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.show()
+
+    def get_stats(self) -> Dict[str, float]:
+        """获取神经元统计信息"""
+        total_time = self.potential_history[-1][0] if self.potential_history else 0
+        return {
+            "神经元ID": self.neuron_id,
+            "总发放次数": self.spike_count,
+            "平均发放频率(Hz)": self.firing_rate,
+            "静息电位(mV)": self.params.resting_potential,
+            "阈值电位(mV)": self.params.threshold_potential,
+            "模拟总时间(ms)": total_time,
+            "平均突触权重": np.mean(self.synaptic_weights) if len(self.synaptic_weights) > 0 else 0
+        }
+
+
+class SimpleNeuralNetwork:
+    """简易神经网络：多神经元连接"""
+    def __init__(self, num_neurons: int):
+        self.neurons = [EnhancedBiologicalNeuron(i) for i in range(num_neurons)]
+        # 连接矩阵：connectivity[i][j] 表示神经元j到i的连接强度
+        self.connectivity = np.random.uniform(0, 0.5, (num_neurons, num_neurons))
+
+    def simulate(self, duration: float, external_inputs: Optional[np.ndarray] = None):
+        """
+        模拟神经网络活动
+        :param duration: 模拟时长 (ms)
+        :param external_inputs: 每个神经元的外部输入 (形状: [时间步, 神经元数])
+        """
+        start_time = time.time()
+        time_steps = int(duration / self.neurons[0].params.time_step)
+        
+        # 初始化外部输入
+        if external_inputs is None:
+            external_inputs = np.random.uniform(0, 1, (time_steps, len(self.neurons)))
+        
+        # 逐时间步模拟
+        for step in range(time_steps):
+            current_time = step * self.neurons[0].params.time_step
+            
+            # 记录每个神经元是否发放
+            spike_status = []
+            for neuron in self.neurons:
+                # 外部输入
+                ext_stim = external_inputs[step, neuron.neuron_id]
+                # 更新神经元状态
+                spike = neuron.update(current_time, ext_stim)
+                spike_status.append(spike)
+            
+            # 神经元之间的信号传递
+            for i, post_neuron in enumerate(self.neurons):
+                # 收集所有前神经元的输入
+                pre_inputs = []
+                for j, pre_neuron in enumerate(self.neurons):
+                    if i != j and spike_status[j]:
+                        pre_inputs.append(self.connectivity[i][j])
+                
+                if pre_inputs:
+                    post_neuron.add_synaptic_input(np.array(pre_inputs), current_time)
+                    # 赫布学习
+                    post_neuron.hebbian_learning(np.array(pre_inputs))
+        
+        # 模拟耗时
+        simulation_time = time.time() - start_time
+        print(f"神经网络模拟完成！耗时: {simulation_time:.2f}秒")
+
+    def plot_network_activity(self):
+        """可视化整个网络的活动"""
+        fig, ax = plt.subplots(figsize=(12, 6))
+        
+        for neuron in self.neurons:
+            times = [t for t, v in neuron.potential_history]
+            potentials = [v for t, v in neuron.potential_history]
+            ax.plot(times, potentials, label=f"神经元 {neuron.neuron_id}", alpha=0.7)
+        
+        ax.set_xlabel("时间 (ms)")
+        ax.set_ylabel("膜电位 (mV)")
+        ax.set_title("神经网络群体活动")
+        ax.legend()
+        ax.grid(True, alpha=0.3)
+        plt.show()
+
+    def print_network_stats(self):
+        """打印网络统计信息"""
+        print("\n=== 神经网络统计信息 ===")
+        for neuron in self.neurons:
+            stats = neuron.get_stats()
+            print(f"\n神经元 {stats['神经元ID']}:")
+            for key, value in stats.items():
+                print(f"  {key}: {value:.2f}")
+
+
+# 单元测试
+class TestEnhancedNeuron(unittest.TestCase):
+    """神经元单元测试"""
+    def setUp(self):
+        self.neuron = EnhancedBiologicalNeuron(0)
+        self.params = NeuronParameters()
+
+    def test_resting_potential(self):
+        """测试静息电位初始化"""
+        self.assertEqual(self.neuron.current_potential, self.params.resting_potential)
+
+    def test_refractory_period(self):
+        """测试不应期"""
+        # 发放动作电位
+        self.neuron.last_spike_time = 0.0
+        # 绝对不应期内无法发放
+        self.assertTrue(self.neuron.check_refractory_period(1.0))
+        # 绝对不应期后可以发放
+        self.assertFalse(self.neuron.check_refractory_period(3.0))
+
+    def test_spike_generation(self):
+        """测试动作电位发放"""
+        # 强制设置电位超过阈值
+        self.neuron.current_potential = self.params.threshold_potential + 10
+        spike = self.neuron.update(10.0)
+        self.assertTrue(spike)
+        self.assertEqual(self.neuron.spike_count, 1)
+
+
+# 演示代码
+def demo_enhanced_neuron():
+    """演示增强版神经元"""
+    # 创建神经元
+    neuron = EnhancedBiologicalNeuron(0)
+    
+    # 模拟100ms的活动
+    duration = 100.0
+    time_steps = int(duration / neuron.params.time_step)
+    
+    for step in range(time_steps):
+        current_time = step * neuron.params.time_step
+        
+        # 生成输入信号（模拟突触输入）
+        input_signal = np.random.uniform(0, 2, 5)
+        # 每20ms加入强刺激
+        if step % 200 == 0:  # 20ms = 200 * 0.1ms
+            input_signal *= 5
+        
+        # 添加突触输入
+        neuron.add_synaptic_input(input_signal, current_time)
+        
+        # 更新神经元状态
+        spike = neuron.update(current_time)
+        
+        # 发放时进行学习
+        if spike:
+            neuron.hebbian_learning(input_signal)
+    
+    # 打印统计信息
+    stats = neuron.get_stats()
+    print("=== 单个神经元模拟结果 ===")
+    for key, value in stats.items():
+        print(f"{key}: {value:.2f}")
+    
+    # 可视化
+    neuron.plot_activity(show_ion_currents=True)
+
+
+def demo_neural_network():
+    """演示神经网络"""
+    # 创建包含3个神经元的网络
+    network = SimpleNeuralNetwork(3)
+    
+    # 模拟200ms的网络活动
+    network.simulate(duration=200.0)
+    
+    # 打印统计信息
+    network.print_network_stats()
+    
+    # 可视化
+    network.plot_network_activity()
+
+
+if __name__ == "__main__":
+    # 运行单元测试
+    # unittest.main(argv=[''], exit=False)
+    
+    # 演示单个神经元
+    demo_enhanced_neuron()
+    
+    # 演示神经网络
+    # demo_neural_network()
